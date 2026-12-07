@@ -127,6 +127,9 @@ void UPCParticleBusAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer
     if (isBypassed)
     {
         limiterGrDb.store(0.0f);
+        bandGrLowDb.store(0.0f);
+        bandGrMidDb.store(0.0f);
+        bandGrHighDb.store(0.0f);
         return;
     }
 
@@ -154,10 +157,13 @@ void UPCParticleBusAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer
 
     constexpr std::array<float, 4> driftFreqs { 90.0f, 420.0f, 2200.0f, 8500.0f };
     const float dt = static_cast<float>(controlInterval) / static_cast<float>(currentSampleRate);
-    const float theta = 1.8f; // Mean reversion speed
-    const float sigma = 0.65f; // Stochastic diffusion intensity
+    const float theta = 1.8f;
+    const float sigma = 0.65f;
 
-    float maxGrBlock = 0.0f;
+    float maxLimGrBlock = 0.0f;
+    float maxLowGrBlock = 0.0f;
+    float maxMidGrBlock = 0.0f;
+    float maxHighGrBlock = 0.0f;
 
     for (int i = 0; i < numSamples; ++i)
     {
@@ -179,40 +185,48 @@ void UPCParticleBusAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer
         std::array<float, 2> dry { inL, inR };
         std::array<float, 2> wet { 0.0f, 0.0f };
 
-        // 2 & 3. 3-Band Crossover + Calibrated Dynamics + Harmonic Waveshaper
+        // 2 & 3. Pre-Character Push/Pull Band EQ -> 3-Band Dynamics -> Harmonic Waveshaper
         for (int ch = 0; ch < 2; ++ch)
         {
             auto& xo = crossovers[ch];
             auto& dyn = bandDyn[ch];
 
-            float low = xo.lp1B.processSample(xo.lp1A.processSample(dry[ch]));
+            // Pre-character Push/Pull EQ applied before multiband dynamics
+            float low = xo.lp1B.processSample(xo.lp1A.processSample(dry[ch])) * gLowUser;
             float rest = xo.hp1B.processSample(xo.hp1A.processSample(dry[ch]));
-            float mid = xo.lp2B.processSample(xo.lp2A.processSample(rest));
-            float high = xo.hp2B.processSample(xo.hp2A.processSample(rest));
+            float mid = xo.lp2B.processSample(xo.lp2A.processSample(rest)) * gMidUser;
+            float high = xo.hp2B.processSample(xo.hp2A.processSample(rest)) * gHighUser;
 
-            // Calibrated band leveling (gentle glue + upward density)
-            auto processBand = [](float sample, float& env, float att, float rel, float thresh, float ratio, float makeup)
+            auto processBand = [](float sample, float& env, float att, float rel,
+                                  float thresh, float ratio, float makeup, float& outGrDb)
             {
                 const float absS = std::abs(sample);
                 env = (absS > env) ? (att * env + (1.0f - att) * absS)
                                    : (rel * env + (1.0f - rel) * absS);
                 float gain = 1.0f;
+                outGrDb = 0.0f;
                 if (env > thresh)
                 {
                     const float overDb = juce::Decibels::gainToDecibels(env / thresh);
                     const float grDb = overDb * (1.0f - 1.0f / ratio);
+                    outGrDb = grDb;
                     gain = juce::Decibels::decibelsToGain(-grDb);
                 }
                 return sample * gain * makeup;
             };
 
-            low = processBand(low, dyn.envLow, attLow, relLow, 0.22f, 2.2f, 1.08f) * gLowUser;
-            mid = processBand(mid, dyn.envMid, attMid, relMid, 0.18f, 2.0f, 1.12f) * gMidUser;
-            high = processBand(high, dyn.envHigh, attHigh, relHigh, 0.14f, 2.4f, 1.18f) * gHighUser;
+            float grL = 0.0f, grM = 0.0f, grH = 0.0f;
+            low = processBand(low, dyn.envLow, attLow, relLow, 0.14f, 2.2f, 1.08f, grL);
+            mid = processBand(mid, dyn.envMid, attMid, relMid, 0.13f, 2.0f, 1.12f, grM);
+            high = processBand(high, dyn.envHigh, attHigh, relHigh, 0.06f, 2.4f, 1.18f, grH);
+
+            maxLowGrBlock = std::max(maxLowGrBlock, grL * amt);
+            maxMidGrBlock = std::max(maxMidGrBlock, grM * amt);
+            maxHighGrBlock = std::max(maxHighGrBlock, grH * amt);
 
             float summed = low + mid + high;
 
-            // Parallel Sonnox-Inflator / God-Particle style cubic waveshaper
+            // Parallel cubic waveshaper density curve
             const float clamped = juce::jlimit(-1.0f, 1.0f, summed * 1.12f);
             const float cubicShape = (1.5f * clamped) - (0.5f * clamped * clamped * clamped);
             const float evenWarmth = 0.035f * clamped * std::abs(clamped);
@@ -239,7 +253,7 @@ void UPCParticleBusAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer
                     const float dW = st.dist(st.rng) * std::sqrt(dt);
                     st.ouState[b] += theta * (0.0f - st.ouState[b]) * dt + sigma * dW;
                     st.ouState[b] = juce::jlimit(-2.5f, 2.5f, st.ouState[b]);
-                    st.targetGainDb[b] = st.ouState[b] * 0.16f * currAmt; // +/- 0.40 dB max tolerance drift
+                    st.targetGainDb[b] = st.ouState[b] * 0.16f * currAmt;
 
                     if (b == 0)
                         *st.bandFilters[b].coefficients = *juce::dsp::IIR::Coefficients<float>::makeLowShelf(
@@ -266,7 +280,6 @@ void UPCParticleBusAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer
                 for (int b = 0; b < 4; ++b)
                     s = st.bandFilters[b].processSample(s);
 
-                // Micro-asymmetric analog tolerance bias
                 const float bias = st.biasState * 0.006f * currAmt;
                 s = s + bias * (s * s);
                 wet[ch] = s;
@@ -283,7 +296,7 @@ void UPCParticleBusAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer
         {
             limGain = ceilLin / limiterEnv;
             const float grDb = -juce::Decibels::gainToDecibels(limGain);
-            maxGrBlock = std::max(maxGrBlock, grDb);
+            maxLimGrBlock = std::max(maxLimGrBlock, grDb);
         }
 
         left[i] = juce::jlimit(-ceilLin, ceilLin, wet[0] * limGain);
@@ -291,7 +304,10 @@ void UPCParticleBusAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer
     }
 
     inputRmsDb.store(juce::Decibels::gainToDecibels(std::sqrt(std::max(inputRmsSq, 1e-12f))));
-    limiterGrDb.store(maxGrBlock);
+    limiterGrDb.store(maxLimGrBlock);
+    bandGrLowDb.store(maxLowGrBlock);
+    bandGrMidDb.store(maxMidGrBlock);
+    bandGrHighDb.store(maxHighGrBlock);
     stochasticActivityL.store(stochastic[0].ouState[1] * smoothCurrent.getCurrentValue());
     stochasticActivityR.store(stochastic[1].ouState[2] * smoothCurrent.getCurrentValue());
 }
