@@ -39,6 +39,9 @@ public:
     // Thread-safe meter values for GUI
     std::atomic<float> inputRmsDb { -60.0f };
     std::atomic<float> limiterGrDb { 0.0f };
+    std::atomic<float> bandGrLowDb { 0.0f };
+    std::atomic<float> bandGrMidDb { 0.0f };
+    std::atomic<float> bandGrHighDb { 0.0f };
     std::atomic<float> stochasticActivityL { 0.0f };
     std::atomic<float> stochasticActivityR { 0.0f };
 
